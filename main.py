@@ -1,11 +1,26 @@
 import ctypes
 from aiohttp import web, WSMsgType
 
+# 配置：是否传输 Apple Pencil 的鼠标点击
+CLICK = True
+
+# iPad 网页中用于映射的区域，坐标均使用 0.0～1.0
+TOP_LEFT = (0.0, 0.0)
+BOTTOM_RIGHT = (1.0, 1.0)
+
 # --- Win32 SendInput 定义 ---
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
 MOUSEEVENTF_LEFTUP = 0x0004
 MOUSEEVENTF_ABSOLUTE = 0x8000
+
+def validate_mapping_region():
+    left, top = TOP_LEFT
+    right, bottom = BOTTOM_RIGHT
+    if not (0.0 <= left < right <= 1.0 and 0.0 <= top < bottom <= 1.0):
+        raise ValueError("TOP_LEFT 和 BOTTOM_RIGHT 必须在 0.0～1.0 范围内，且左上角小于右下角")
+
+validate_mapping_region()
 
 class MOUSEINPUT(ctypes.Structure):
     _fields_ = [("dx", ctypes.c_long), ("dy", ctypes.c_long),
@@ -19,9 +34,15 @@ class INPUT(ctypes.Structure):
     _fields_ = [("type", ctypes.c_ulong), ("_input", _INPUT)]
 
 def send_mouse(nx, ny, flags=0):
-    # nx, ny in [0.0, 1.0] -> [0, 65535]
-    x = int(max(0.0, min(1.0, nx)) * 65535)
-    y = int(max(0.0, min(1.0, ny)) * 65535)
+    left, top = TOP_LEFT
+    right, bottom = BOTTOM_RIGHT
+
+    # 将 iPad 页面中的映射区域线性映射到整个电脑屏幕
+    screen_x = (nx - left) / (right - left)
+    screen_y = (ny - top) / (bottom - top)
+
+    x = int(max(0.0, min(1.0, screen_x)) * 65535)
+    y = int(max(0.0, min(1.0, screen_y)) * 65535)
     inp = INPUT(type=0, mi=MOUSEINPUT(x, y, 0, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | flags, 0, None))
     ctypes.windll.user32.SendInput(1, ctypes.byref(inp), ctypes.sizeof(INPUT))
 
@@ -64,16 +85,30 @@ async def index(request):
 async def ws_handler(request):
     ws = web.WebSocketResponse()
     await ws.prepare(request)
+    mouse_down = False
+    last_x, last_y = 0.5, 0.5
     async for msg in ws:
         if msg.type == WSMsgType.TEXT:
-            t, x, y, p = msg.data.split(',')
-            nx, ny = float(x), float(y)
+            try:
+                t, x, y, _pressure = msg.data.split(',')
+                nx, ny = float(x), float(y)
+            except (ValueError, AttributeError):
+                continue
+
+            last_x, last_y = nx, ny
             if t == 'd':
-                send_mouse(nx, ny, MOUSEEVENTF_LEFTDOWN)
+                if CLICK:
+                    send_mouse(nx, ny, MOUSEEVENTF_LEFTDOWN)
+                    mouse_down = True
             elif t == 'm':
                 send_mouse(nx, ny)
             elif t == 'u':
-                send_mouse(nx, ny, MOUSEEVENTF_LEFTUP)
+                if CLICK and mouse_down:
+                    send_mouse(nx, ny, MOUSEEVENTF_LEFTUP)
+                    mouse_down = False
+
+    if mouse_down:
+        send_mouse(last_x, last_y, MOUSEEVENTF_LEFTUP)
     return ws
 
 app = web.Application()
